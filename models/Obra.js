@@ -33,6 +33,15 @@ const Obra = sequelize.define(
       allowNull: false,
       defaultValue: false,
     },
+
+    // La casa central: trabajos sin pliego ni presupuesto (albañilería en la
+    // oficina). Solo tiene contratistas, y cada certificado se arma con los
+    // ítems del glosario. La crea la migración; hay una por empresa.
+    es_casa_central: {
+      type: DataTypes.BOOLEAN,
+      allowNull: false,
+      defaultValue: false,
+    },
   },
   {
     tableName: "obras",

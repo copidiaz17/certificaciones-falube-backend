@@ -42,6 +42,7 @@ import {
   SubcontratoActualizacion, SubcontratoActualizacionItem,
 } from "../models/SubcontratoActualizacion.js";
 import SubcontratoPago from "../models/SubcontratoPago.js";
+import ItemGeneral from "../models/ItemGeneral.js";
 
 import { authMiddleware } from "./auth.js";
 import { hasRole, ROLES } from "../middlewares/authorization.js";
@@ -93,6 +94,7 @@ async function cargar(obraId, subId, t) {
     where: { id: subId, obra_id: obraId }, transaction: t, ...(t ? { lock: t.LOCK.UPDATE } : {}),
   });
   if (!sub) return null;
+  const obra = await Obra.findByPk(obraId, { attributes: ["id", "es_casa_central"], raw: true, transaction: t });
 
   const items = (await SubcontratoItem.findAll({ where: { subcontrato_id: sub.id }, raw: true, transaction: t })).sort(porOrden);
   const todos = await SubcontratoCertificado.findAll({
@@ -116,6 +118,9 @@ async function cargar(obraId, subId, t) {
   const vigentes = todos.filter((c) => !c.anulado);
   return {
     sub,
+    // La casa central no tiene pliego ni orden de compra: cada certificado
+    // trae sus propios renglones, del glosario.
+    casaCentral: !!obra?.es_casa_central,
     items,
     todos,
     vigentes,
@@ -222,8 +227,11 @@ async function validarOC({ obraId, body, existentes = new Set(), t }) {
   if (body.fecha_inicio && !esFecha(norm(body.fecha_inicio))) return { error: "La fecha de inicio no es válida." };
   if (body.estado && !ESTADOS.includes(body.estado)) return { error: "Estado inválido." };
 
+  // En la casa central no hay presupuesto: el contratista se carga solo con sus
+  // datos, y lo que hace va en cada certificado.
+  const obra = await Obra.findByPk(obraId, { attributes: ["id", "es_casa_central"], raw: true, transaction: t });
   const items = Array.isArray(body.items) ? body.items : [];
-  if (!items.length) return { error: "La orden de compra tiene que tener al menos un ítem." };
+  if (!items.length && !obra?.es_casa_central) return { error: "La orden de compra tiene que tener al menos un ítem." };
 
   const pliego = await PliegoItem.findAll({ where: { obraId }, raw: true, transaction: t });
   const pliegoPorId = new Map(pliego.map((p) => [p.id, p]));
@@ -255,6 +263,12 @@ async function validarOC({ obraId, body, existentes = new Set(), t }) {
         itemOrigen = it.item_origen_id ? Number(it.item_origen_id) : null;
         if (!itemOrigen || !existentes.has(itemOrigen)) {
           return { error: `El adicional "${descripcion}" es por mayor cantidad: indicá qué rubro de la OC amplía.` };
+        }
+        // Puede ampliar cualquier rubro de la OC, también un adicional
+        // "ítem nuevo" (Isame, Plaza de la Chacarera, no tiene otra cosa),
+        // pero no a sí mismo.
+        if (it.id && itemOrigen === Number(it.id)) {
+          return { error: `"${descripcion}" no puede ampliarse a sí mismo: elegí el rubro que amplía.` };
         }
       }
     }
@@ -391,6 +405,7 @@ router.get("/:obraId/subcontratos/:subId", authMiddleware, LEER, async (req, res
 
     return res.json({
       subcontrato: datosCabecera(d.sub),
+      casa_central: d.casaCentral,
       items: itemsPlanos(d.items).map((it) => ({
         ...it,
         precio_vigente: precioEn(it, null, d.actualizaciones),
@@ -427,6 +442,14 @@ router.put("/:obraId/subcontratos/:subId", authMiddleware, ESCRIBIR, async (req,
     const existentes = new Set(d.items.map((i) => i.id));
     const datos = await validarOC({ obraId, body: req.body, existentes, t });
     if (datos.error) { await t.rollback(); return res.status(400).json({ message: datos.error }); }
+
+    // En la casa central los ítems nacen en cada certificado: corregir los
+    // datos del contratista no los toca.
+    if (d.casaCentral) {
+      await d.sub.update(datos.cabecera, { transaction: t });
+      await t.commit();
+      return res.json({ ok: true, message: "Datos del contratista actualizados" });
+    }
 
     if (datos.items.some((i) => i.id && !existentes.has(i.id))) {
       await t.rollback();
@@ -528,6 +551,10 @@ function armarPlanilla(d, cert) {
   );
   return {
     subcontrato: datosCabecera(d.sub),
+    casa_central: d.casaCentral,
+    // En la casa central, los renglones de ESTE certificado: el trabajo hecho,
+    // con el ítem del glosario, la cantidad y el precio.
+    lineas: d.casaCentral ? lineasCasaCentral(d, cert) : [],
     certificado: {
       id: cert.id || null, numero: cert.numero, desde: norm(cert.desde), hasta: norm(cert.hasta),
       fecha: norm(cert.fecha) || null, anulado: !!cert.anulado, observaciones: cert.observaciones || null,
@@ -573,11 +600,20 @@ router.get("/:obraId/subcontratos/:subId/certificados/nuevo", authMiddleware, LE
     const d = await cargar(obraId, subId);
     if (!d) return res.status(404).json({ message: "Subcontrato no encontrado" });
     const ultimo = d.vigentes[d.vigentes.length - 1];
-    const periodo = sugerirPeriodo({
+    let periodo = sugerirPeriodo({
       ultimoHasta: ultimo ? norm(ultimo.hasta) : null,
       inicio: d.sub.fecha_inicio || d.sub.fecha_contrato,
       periodicidad: d.sub.periodicidad,
     });
+    // En casa central el contratista se carga sin fecha de inicio: el primer
+    // certificado propone la quincena de hoy, en vez de dejar el período vacío.
+    if (!periodo.desde && d.casaCentral) {
+      const [a, m, dia] = hoyISO().split("-");
+      const ultimoDia = new Date(Date.UTC(Number(a), Number(m), 0)).getUTCDate();
+      periodo = Number(dia) <= 15
+        ? { desde: `${a}-${m}-01`, hasta: `${a}-${m}-15` }
+        : { desde: `${a}-${m}-16`, hasta: `${a}-${m}-${String(ultimoDia).padStart(2, "0")}` };
+    }
     // El siguiente al último vigente: el número de uno eliminado queda libre.
     const numero = d.vigentes.reduce((m, c) => Math.max(m, c.numero), 0) + 1;
     return res.json(armarPlanilla(d, { id: null, numero, desde: periodo.desde, hasta: periodo.hasta, fecha: hoyISO() }));
@@ -609,7 +645,7 @@ router.get("/:obraId/subcontratos/:subId/certificados/:certId", authMiddleware, 
  * `nuevos` son rubros que no estaban en la OC y se cargan directo en el
  * certificado: se registran como adicional "ítem nuevo".
  */
-function validarCertificado({ body, d, anteriorHasta, siguiente = null }) {
+function validarCertificado({ body, d, anteriorHasta, siguiente = null, permitirVacio = false }) {
   const desde = norm(body.desde);
   const hasta = norm(body.hasta);
   if (!esFecha(desde) || !esFecha(hasta) || desde > hasta) return { error: "Indicá el período: desde y hasta." };
@@ -662,7 +698,7 @@ function validarCertificado({ body, d, anteriorHasta, siguiente = null }) {
     descuentos.push({ tipo, concepto: concepto || null, importe: r2(importe) });
   }
 
-  if (!items.some((i) => i.cantidad > 0) && !nuevos.length && !descuentos.length) {
+  if (!permitirVacio && !items.some((i) => i.cantidad > 0) && !nuevos.length && !descuentos.length) {
     return { error: "El certificado está vacío: cargá cantidades, ítems nuevos o descuentos." };
   }
   return {
@@ -753,6 +789,96 @@ async function guardarLineas({ cert, lineas, descuentos, t }) {
   }
 }
 
+/* ======================================================
+   CASA CENTRAL — el certificado se arma con el glosario
+   No hay pliego ni orden de compra: cada certificado trae sus renglones, cada
+   uno un ítem del glosario (catálogo general) con cantidad y precio. Cada
+   renglón es un ítem propio de ese certificado (`creado_en_certificado_id`),
+   así que corregir o eliminar el certificado lo acompaña, como un ítem nuevo
+   de una obra, pero sin llamarlo adicional ni pedir confirmación: en la casa
+   central todo lo que se certifica es trabajo hecho y nada estaba acordado.
+====================================================== */
+
+/** Los renglones de un certificado de la casa central, como los muestra la pantalla. */
+function lineasCasaCentral(d, cert) {
+  if (!cert.id) return [];
+  const lineas = d.certItemsPorCert[cert.id] || [];
+  return d.items
+    .filter((it) => it.creado_en_certificado_id === cert.id)
+    .map((it) => {
+      const ci = lineas.find((x) => x.subcontrato_item_id === it.id);
+      const cantidad = Number(ci ? ci.cantidad : it.cantidad);
+      const precio = Number(ci ? ci.precio_unitario : it.precio_unitario);
+      return {
+        item_general_id: it.item_general_id, descripcion: it.descripcion, unidad: it.unidad,
+        cantidad: r4(cantidad), precio_unitario: r2(precio), importe: r2(cantidad * precio),
+      };
+    });
+}
+
+/** Valida un certificado de la casa central: el período, los descuentos y los renglones del glosario. */
+async function validarCasaCentral({ body, d, anteriorHasta, siguiente = null, t }) {
+  const base = validarCertificado({ body: { ...body, items: [], nuevos: [] }, d, anteriorHasta, siguiente, permitirVacio: true });
+  if (base.error) return base;
+
+  const pedidos = Array.isArray(body.lineas) ? body.lineas : [];
+  const ids = [...new Set(pedidos.map((l) => Number(l.item_general_id)).filter(Boolean))];
+  const glosario = new Map(
+    (ids.length ? await ItemGeneral.findAll({ where: { id: ids }, attributes: ["id", "nombre", "unidadMedida"], raw: true, transaction: t }) : [])
+      .map((g) => [g.id, g])
+  );
+  const vistos = new Set();
+  const lineas = [];
+  for (const l of pedidos) {
+    const g = glosario.get(Number(l.item_general_id));
+    if (!g) return { error: "Cada renglón tiene que ser un ítem del glosario. Si el trabajo no está, agregalo al glosario primero." };
+    if (vistos.has(g.id)) return { error: `"${g.nombre}" está dos veces: sumá las cantidades en un solo renglón.` };
+    vistos.add(g.id);
+    const cantidad = Number(l.cantidad);
+    const precio = Number(l.precio_unitario);
+    if (!Number.isFinite(cantidad) || cantidad <= 0) return { error: `"${g.nombre}" necesita una cantidad mayor a 0.` };
+    if (!Number.isFinite(precio) || precio < 0) return { error: `"${g.nombre}" tiene un precio inválido.` };
+    lineas.push({
+      item_general_id: g.id, descripcion: String(g.nombre).slice(0, 600),
+      unidad: String(g.unidadMedida || "").trim().slice(0, 30) || null, cantidad: r4(cantidad), precio_unitario: r2(precio),
+    });
+  }
+  if (!lineas.length && !base.descuentos.length) {
+    return { error: "El certificado está vacío: agregá los trabajos hechos, con su cantidad y su precio." };
+  }
+  return { ...base, lineas };
+}
+
+/** Crea los renglones de un certificado de la casa central (un ítem por renglón) y sus descuentos. */
+async function guardarCasaCentral({ d, cert, datos, t }) {
+  const orden = d.items.reduce((m, i) => Math.max(m, i.orden), 0);
+  const lineas = [];
+  for (const [k, l] of datos.lineas.entries()) {
+    const item = await SubcontratoItem.create({
+      subcontrato_id: d.sub.id, pliego_item_id: null, item_general_id: l.item_general_id, numero: String(k + 1),
+      descripcion: l.descripcion, unidad: l.unidad, cantidad: l.cantidad, precio_unitario: l.precio_unitario,
+      origen: "contrato", tipo_adicional: null, creado_en_certificado_id: cert.id, orden: orden + k + 1,
+    }, { transaction: t });
+    lineas.push({ id: item.id, cantidad: l.cantidad, precio_unitario: l.precio_unitario });
+  }
+  await guardarLineas({ cert, lineas, descuentos: datos.descuentos, t });
+}
+
+/**
+ * Lo ya pagado no puede quedar por encima de lo que el certificado manda
+ * pagar: el pago quedaría de más sin que nadie lo vea. Devuelve el mensaje si
+ * pasa, o null. Se mira con lo ya guardado, dentro de la misma transacción.
+ */
+async function pagadoPasaElCertificado({ obraId, subId, d, cert, t }) {
+  const pagado = pagadoDe(d, cert);
+  if (!(pagado > 0)) return null;
+  const despues = await cargar(obraId, subId, t);
+  const aPagar = armarPlanilla(despues, despues.vigentes.find((c) => c.id === cert.id)).totales.a_pagar;
+  if (pagado <= r2(aPagar) + 0.01) return null;
+  return `Al certificado N° ${cert.numero} ya se le pagaron ${pesos(pagado)} y con esta corrección quedaría en ${pesos(aPagar)} a pagar. `
+    + "Corregí o borrá primero el pago (o pasá la diferencia a anticipo).";
+}
+
 router.post("/:obraId/subcontratos/:subId/certificados", authMiddleware, ESCRIBIR, async (req, res) => {
   const t = await sequelize.transaction();
   try {
@@ -762,6 +888,20 @@ router.post("/:obraId/subcontratos/:subId/certificados", authMiddleware, ESCRIBI
     if (d.sub.estado === "anulado") { await t.rollback(); return res.status(400).json({ message: "El subcontrato está anulado." }); }
 
     const ultimo = d.vigentes[d.vigentes.length - 1];
+
+    if (d.casaCentral) {
+      const datos = await validarCasaCentral({ body: req.body, d, anteriorHasta: ultimo ? norm(ultimo.hasta) : null, t });
+      if (datos.error) { await t.rollback(); return res.status(400).json({ message: datos.error }); }
+      const numero = d.vigentes.reduce((m, c) => Math.max(m, c.numero), 0) + 1;
+      const cert = await SubcontratoCertificado.create({
+        subcontrato_id: d.sub.id, numero, desde: datos.desde, hasta: datos.hasta,
+        fecha: datos.fecha || hoyISO(), observaciones: datos.observaciones, creado_por_id: req.user?.id || null,
+      }, { transaction: t });
+      await guardarCasaCentral({ d, cert, datos, t });
+      await t.commit();
+      return res.status(201).json({ ok: true, id: cert.id, numero, adicionales_registrados: [], message: `Certificado N° ${numero} guardado` });
+    }
+
     const datos = validarCertificado({ body: req.body, d, anteriorHasta: ultimo ? norm(ultimo.hasta) : null });
     if (datos.error) { await t.rollback(); return res.status(400).json({ message: datos.error }); }
 
@@ -815,6 +955,29 @@ router.put("/:obraId/subcontratos/:subId/certificados/:certId", authMiddleware, 
     const pos = d.vigentes.findIndex((c) => c.id === cert.id);
     const previo = d.vigentes[pos - 1];
     const siguiente = d.vigentes[pos + 1] || null;
+
+    // En la casa central el certificado es sus renglones: se rehacen enteros.
+    if (d.casaCentral) {
+      const datos = await validarCasaCentral({ body: req.body, d, anteriorHasta: previo ? norm(previo.hasta) : null, siguiente, t });
+      if (datos.error) { await t.rollback(); return res.status(400).json({ message: datos.error }); }
+      await SubcontratoCertificado.update(
+        {
+          desde: datos.desde, hasta: datos.hasta, fecha: datos.fecha || cert.fecha, observaciones: datos.observaciones,
+          editado_por_id: req.user?.id || null,
+        },
+        { where: { id: cert.id }, transaction: t }
+      );
+      await SubcontratoCertificadoItem.destroy({ where: { certificado_id: cert.id }, transaction: t });
+      await SubcontratoDescuento.destroy({ where: { certificado_id: cert.id }, transaction: t });
+      const nacidos = d.items.filter((i) => i.creado_en_certificado_id === cert.id).map((i) => i.id);
+      if (nacidos.length) await SubcontratoItem.destroy({ where: { id: nacidos }, transaction: t });
+      await guardarCasaCentral({ d, cert, datos, t });
+      const pasa = await pagadoPasaElCertificado({ obraId, subId, d, cert, t });
+      if (pasa) { await t.rollback(); return res.status(400).json({ message: pasa }); }
+      await t.commit();
+      return res.json({ ok: true, adicionales_registrados: [], message: `Certificado N° ${cert.numero} corregido` });
+    }
+
     const datos = validarCertificado({ body: req.body, d, anteriorHasta: previo ? norm(previo.hasta) : null, siguiente });
     if (datos.error) { await t.rollback(); return res.status(400).json({ message: datos.error }); }
 
@@ -879,20 +1042,8 @@ router.put("/:obraId/subcontratos/:subId/certificados/:certId", authMiddleware, 
       ],
     });
 
-    // Lo ya pagado no puede quedar por encima de lo que el certificado manda
-    // pagar: el pago quedaría de más sin que nadie lo vea.
-    const pagado = pagadoDe(d, cert);
-    if (pagado > 0) {
-      const despues = await cargar(obraId, subId, t);
-      const aPagar = armarPlanilla(despues, despues.vigentes.find((c) => c.id === cert.id)).totales.a_pagar;
-      if (pagado > r2(aPagar) + 0.01) {
-        await t.rollback();
-        return res.status(400).json({
-          message: `Al certificado N° ${cert.numero} ya se le pagaron ${pesos(pagado)} y con esta corrección quedaría en ${pesos(aPagar)} a pagar. `
-            + "Corregí o borrá primero el pago (o pasá la diferencia a anticipo).",
-        });
-      }
-    }
+    const pasa = await pagadoPasaElCertificado({ obraId, subId, d, cert, t });
+    if (pasa) { await t.rollback(); return res.status(400).json({ message: pasa }); }
 
     await t.commit();
     return res.json({ ok: true, adicionales_registrados: extras, message: `Certificado N° ${cert.numero} corregido` });

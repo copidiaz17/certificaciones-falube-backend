@@ -21,6 +21,10 @@ const SubcontratoItem = sequelize.define(
     // Nulo cuando el ítem no está en el pliego de la obra.
     pliego_item_id: { type: DataTypes.INTEGER, allowNull: true },
 
+    // En la casa central, que no tiene pliego: el ítem del glosario (catálogo
+    // general) del que sale el renglón.
+    item_general_id: { type: DataTypes.INTEGER, allowNull: true },
+
     numero: { type: DataTypes.STRING, allowNull: true },
     descripcion: { type: DataTypes.STRING(600), allowNull: true },
     unidad: { type: DataTypes.STRING(30), allowNull: true },

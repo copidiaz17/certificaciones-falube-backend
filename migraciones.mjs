@@ -206,6 +206,23 @@ export async function migrar({ silencioso = false } = {}) {
   // Quién corrigió un certificado: se puede corregir cualquiera, no solo el último.
   await agregarColumna("subcontrato_certificados", "editado_por_id", "INT NULL DEFAULT NULL", log);
 
+  // ── Casa central (pedido de José, 18/12/2026) ────────────────────────────
+  // En la oficina se hacen trabajos de albañilería sin pliego ni presupuesto:
+  // se hace el trabajo y se paga. Esa "obra" solo tiene contratistas, y sus
+  // certificados se arman con los ítems del glosario (el catálogo general).
+  await agregarColumna("obras", "es_casa_central", "TINYINT(1) NOT NULL DEFAULT 0", log);
+  await agregarColumna("subcontrato_items", "item_general_id", "INT NULL DEFAULT NULL", log);
+  if (await columnaExiste("obras", "es_casa_central")) {
+    const [[{ hay }]] = await sequelize.query("SELECT COUNT(*) AS hay FROM obras WHERE es_casa_central = 1");
+    if (!Number(hay)) {
+      await sequelize.query(
+        `INSERT INTO obras (nombre, es_casa_central, solo_costo_total, createdAt, updatedAt)
+         VALUES ('Casa central', 1, 0, NOW(), NOW())`
+      );
+      log("   ✅ obra «Casa central» creada");
+    }
+  }
+
   log("✅ Esquema al día");
 }
 

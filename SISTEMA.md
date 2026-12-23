@@ -107,13 +107,15 @@ Detalles que hacen perder tiempo si no se saben:
 - Arrancar el servidor como tarea de fondo aparte; con `&` en la misma línea se colgó una vez.
 - **Nunca contra producción.**
 
-### Suites (`pruebas/`) — 442 casos, verdes en los dos backends
+### Suites (`pruebas/`) — 482 casos, verdes en los dos backends
 
 | Suite | Qué cubre |
 |---|---|
 | `subcontratos.mjs` (91) | Circuito del subcontratista: OC, certificados, adicionales, confirmación |
 | `subcontratos-actualizacion.mjs` (41) | Actualizaciones de precio del contrato del subcontratista |
 | `subcontratos-pagos.mjs` (39) | Pagos con su forma y sus datos, anticipos y su aviso, topes y candados |
+| `subcontratos-ampliar.mjs` (10) | Ampliar un adicional «ítem nuevo» (caso Isame) y el aviso de repetido |
+| `casa-central.mjs` (30) | Casa central: contratista sin OC, certificado con el glosario, corrección y pagos |
 | `mi-password.mjs` (11) | Cambiar mi contraseña: pide la actual, mínimo 8, se guarda cifrada |
 | `replanteo.mjs` (64) | Plan por versiones: disponible, curva, edición, borrado, migración de replanteos viejos |
 | `informe-avance.mjs` (51) | Informe de avance y trabajos fuera del pliego |
@@ -219,6 +221,12 @@ calcados de la planilla de Excel de Carlos Loza.
   - `de_mas` → más cantidad de un rubro que ya estaba (dice cuál amplía). En pantalla y en el PDF
     se llama **"mayor cantidad"**: "cargado de más" sonaba a error del técnico (19/10/2026).
   - `nuevo` → un rubro que no existía (se crea con `creado_en_certificado_id`).
+- **Una ampliación («mayor cantidad») puede agrandar cualquier rubro de la OC, también un adicional
+  «ítem nuevo»**, pero no a sí misma (23/12/2026). La pantalla de la OC solo ofrecía los del contrato,
+  y la OC de Isame en Plaza de la Chacarera (Falube), hecha solo de ítems nuevos, no tenía cómo
+  ampliarlos: Andrea los volvió a cargar como ítem nuevo y quedaron repetidos. En el certificado, un
+  ítem nuevo que se llama igual que un renglón de la OC se avisa y pide confirmación: lo de más va
+  en su renglón.
 - Lo certificado por encima de lo contratado sale como **renglón propio**: el rubro original nunca
   pasa del 100 %.
 - **El precio se congela** al certificar: cambiar el precio del ítem no revalúa lo ya certificado.
@@ -243,6 +251,17 @@ calcados de la planilla de Excel de Carlos Loza.
   numeración quedaba con un hueco, como el N° 14 de Loza). Al corregir/eliminar, los ítems nuevos que ese certificado creó lo acompañan (uno que
   otro certificado posterior también certifica no se puede llevar a cero).
 - **Descuentos**: líneas libres (adelanto de dinero, herramientas, otro) con el importe convenido.
+- **Casa central** (`obras.es_casa_central`, pedido de José, 18/12/2026). En la oficina se hacen
+  trabajos de albañilería sin pliego ni presupuesto: se hace el trabajo y se paga. La migración crea
+  la obra **Casa central** si no hay ninguna marcada; al tocarla va derecho a sus contratistas.
+  - El contratista se carga **sin orden de compra** (solo nombre, CUIT, desde cuándo y observaciones).
+  - Cada certificado se arma con **renglones del glosario** (el catálogo general, `itemgenerals`): ítem,
+    cantidad y precio. Si el trabajo no está, se agrega al glosario desde la planilla. Cada renglón es un
+    ítem propio de ese certificado (`creado_en_certificado_id`, `subcontrato_items.item_general_id`), sin
+    llamarlo adicional ni pedir confirmación: corregir el certificado lo rehace entero y eliminarlo se lo lleva.
+  - Sin fecha de inicio, el primer certificado propone la quincena de hoy.
+  - Descuentos, pagos, anticipos y el PDF ("Certificado de contratista", tabla simple) como en cualquier obra.
+  - El detalle muestra lo certificado, lo pagado y los trabajos; no hay acordado, avance ni curva.
 - **Pagos y anticipos** (`subcontrato_pagos`, `models/SubcontratoPago.js`; pedido de José, 07/12/2026).
   Antes el certificado terminaba en "Total a pagar" y del pago no quedaba nada. Cada pago lleva su
   **forma** (transferencia, cheque, echeq, efectivo u otra) y sus **datos**: número (de cheque, de
